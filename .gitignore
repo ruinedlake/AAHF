@@ -1,0 +1,74 @@
+# 本地产物
+.runtime/
+debug/
+logs/
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+*.log
+*.dmp
+*.bak
+*.tmp
+*.zip
+*.7z
+*.rar
+dist/
+build/
+.idea/
+.vscode/
+*.code-workspace
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# 第三方二进制（MAA 约 550MB；许可证文件保留）
+tools/MAA/*
+!tools/MAA/LICENSE
+
+# 编译产物
+ArknightsCopilot.exe
+scripts/*.o
+*.pdb
+
+# 账号、密钥与个人配置
+config/*
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+*.dpapi
+*.sqlite*
+*.db
+*.token
+*.env
+*.local.*
+
+# 仅公开模板、演示 JSON 和裁剪后的游戏数据，避免误提交另存的 BOX 和作业
+*.json
+!/config/maa.example.json
+!/samples/box_demo.json
+!/samples/job_demo_1-7.json
+!/data/operators.json
+!/data/stages.json
+!/data/module_branches.json
+*.jsonl
+*.csv
+*.xlsx
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.bmp
+*.mp4
+
+# 本地协作记录、调研笔记和本地安装包的说明
+/AGENTS.md
+/项目进度.md
+/docs/*调研.md
+/明日方舟作业工具-配置指南.pdf

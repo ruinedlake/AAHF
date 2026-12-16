@@ -1,0 +1,23 @@
+{
+    "stage_name": "1-7",
+    "opers": [
+        { "name": "桃金娘", "skill": 1, "skill_usage": 2, "skill_times": 2 },
+        { "name": "德克萨斯", "skill": 2, "skill_usage": 2, "skill_times": 1 },
+        { "name": "能天使", "skill": 3, "skill_usage": 1 },
+        { "name": "星熊", "skill": 2, "skill_usage": 1 },
+        { "name": "艾雅法拉", "skill": 2, "skill_usage": 1 },
+        { "name": "白面鸮", "skill": 2, "skill_usage": 1 }
+    ],
+    "actions": [
+        { "type": "Deploy", "name": "桃金娘", "location": [2, 4], "direction": "Right", "costs": 10 },
+        { "type": "Deploy", "name": "德克萨斯", "location": [2, 2], "direction": "Right", "costs": 16 },
+        { "type": "Deploy", "name": "能天使", "location": [1, 2], "direction": "Right", "costs": 30 },
+        { "type": "Deploy", "name": "星熊", "location": [2, 3], "direction": "Right", "costs": 40 },
+        { "type": "Deploy", "name": "艾雅法拉", "location": [1, 4], "direction": "Right", "costs": 50 },
+        { "type": "Deploy", "name": "白面鸮", "location": [2, 5], "direction": "Up", "costs": 60 }
+    ],
+    "doc": {
+        "title": "[示例] 1-7 标准开局",
+        "details": "仅用于演示数据结构与 box 分析，坐标和时序未经过实战验证，请勿直接使用。"
+    }
+}
