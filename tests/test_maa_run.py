@@ -63,6 +63,16 @@ class ParamsTest(unittest.TestCase):
         plain = build_params(Path("job.json"), formation=True, navigate=False)
         self.assertNotIn("support_unit_usage", plain)
 
+    def test_relaxed_and_manual_formation_in_both_modes(self):
+        for navigate in (False, True):
+            opts = {"navigate": navigate, "support_unit_usage": 1, "ignore_requirements": True}
+            relaxed = build_params(Path("original.json"), formation=True, **opts)
+            self.assertTrue(relaxed["ignore_requirements"])
+            self.assertEqual(relaxed["support_unit_usage"], 1)
+            manual = build_params(Path("original.json"), formation=False, **opts)
+            self.assertFalse(manual["formation"] or manual["ignore_requirements"])
+            self.assertNotIn("support_unit_usage", manual)
+
 
 @unittest.skipUnless(STAGES.exists(), "缺少关卡索引")
 class MissingNamesTest(unittest.TestCase):
@@ -116,6 +126,17 @@ class NormalizeTest(unittest.TestCase):
 
 
 class CollectTest(unittest.TestCase):
+    def test_formation_warnings_are_reported_without_forcing_failure(self):
+        queue = Queue()
+        for key in ("level", "level", "skill_level", "elite", "module"):
+            queue.put(event(Message.SubTaskExtraInfo, {"what": "BattleFormationOperUnavailable",
+                            "details": {"oper_name": "桃金娘", "requirement_type": key}}))
+        queue.put(event(Message.TaskChainCompleted, {"taskchain": "Copilot"}))
+        result = collect(queue, Message, timeout=5, started=monotonic())
+        self.assertEqual(result["maa_status"], "completed")
+        self.assertEqual([r["requirement"] for r in result["formation_issues"]],
+                         ["等级", "技能等级或专精", "精英阶段", "模组"])
+
     def test_callback_stars_survive_chain_error_and_conflicting_log(self):
         queue = Queue()
         queue.put(event(Message.SubTaskExtraInfo, {"what": "StageDrops", "details": {"stars": 3}}))
@@ -239,6 +260,7 @@ class StarEvidenceTest(unittest.TestCase):
 
     def _log(self, text: str) -> Path:
         handle = tempfile.NamedTemporaryFile("w", suffix=".log", delete=False, encoding="utf-8")
+        self.addCleanup(Path(handle.name).unlink, missing_ok=True)
         handle.write(text)
         handle.close()
         return Path(handle.name)
@@ -292,7 +314,15 @@ class FailureHintTest(unittest.TestCase):
         )
         failure = read_failure(self._log(text), 0)
         self.assertEqual(failure["task"], "OperatorMissing")
-        self.assertIn("助战", failure["hint"])
+        self.assertIn("未开启助战", failure["hint"])
+        self.assertNotIn("助战列表里没有找到", failure["hint"])
+
+    def test_missing_with_support_does_not_claim_a_search_for_each_operator(self):
+        text = '{"why":"OperatorMissing","opers":[{"name":"夜莺"},{"name":"能天使"}]}'
+        failure = read_failure(self._log(text), 0, support_unit_usage=1)
+        self.assertIn("夜莺、能天使", failure["hint"])
+        self.assertIn("最多补 1 人", failure["hint"])
+        self.assertNotIn("未开启助战", failure["hint"])
 
     def test_offset_ignores_previous_failure(self):
         text = 'SubTaskError {"first":["BattleStartAll"]}\nnew run ok\n'

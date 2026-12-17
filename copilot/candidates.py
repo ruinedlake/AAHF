@@ -8,6 +8,7 @@ from .analyze import Analysis, analyze
 from .operators import OperatorTable
 from .prts import JobSummary
 from .roster import Roster
+from .training import Standards
 
 
 def supports_difficulty(flag: int | None, difficulty: str) -> bool:
@@ -90,15 +91,26 @@ class Candidate:
 
     @property
     def sort_key(self) -> tuple:
-        # 先看要解决几个问题（越少越容易抄），同档再看质量分。
+        # 同等编队条件下优先推荐符合星级建议的作业，默认值不占助战位。
         return (self.problems, self.missing, self.underleveled, self.unknown,
+                len(self.analysis.practice), len(self.analysis.verify),
                 -self.quality, -self.summary.rating_level, -self.summary.views)
+
+    @property
+    def advice(self) -> str:
+        if self.unknown:
+            return "待核对练度"
+        if self.analysis.practice:
+            return self.analysis.practice_label
+        if self.analysis.verify:
+            return "默认待核对"
+        return ""
 
     def verdict(self) -> str:
         if self.problems == 0:
-            return "待核对练度" if self.unknown else "可直抄"
+            return self.advice or "可直抄"
         if self.borrowable:
-            return f"借1人（{self.problem_names()}）"
+            return f"借1人（{self.problem_names()}）" + (f" · {self.advice}" if self.advice else "")
         parts = []
         if self.missing:
             parts.append(f"缺{self.missing}")
@@ -117,9 +129,11 @@ class Candidate:
         return "、".join(names)
 
 
-def rank(summaries: list[JobSummary], roster: Roster, table: OperatorTable) -> list[Candidate]:
+def rank(
+    summaries: list[JobSummary], roster: Roster, table: OperatorTable, *, standards: Standards | None = None,
+) -> list[Candidate]:
     candidates = [
-        Candidate(summary=item, analysis=analyze(item.to_job(), roster, table))
+        Candidate(summary=item, analysis=analyze(item.to_job(), roster, table, standards=standards))
         for item in summaries
     ]
     candidates.sort(key=lambda c: c.sort_key)

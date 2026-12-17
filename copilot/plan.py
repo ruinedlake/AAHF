@@ -11,6 +11,7 @@ from .operators import OperatorTable, load_table
 from .prts import query
 from .roster import Roster, load_roster
 from .stages import Stage, load_stages
+from .training import Standards
 
 
 @dataclass
@@ -23,8 +24,12 @@ class JobSearch:
 
     @property
     def direct(self) -> list[Candidate]:
-        """缺员和练度都满足，才算"能直接抄"。"""
+        """无明确缺口，不需要借人。仍可能有建议演习或需要核对的候选。"""
         return [c for c in self.candidates if c.problems == 0]
+
+    @property
+    def direct_label(self) -> str:
+        return "无需助战" if any(c.advice for c in self.direct) else "可直接抄"
 
     @property
     def borrowable(self) -> list[Candidate]:
@@ -66,6 +71,7 @@ def search_jobs(
     limit: int = 20,
     timeout: float = 30.0,
     proven: bool = True,
+    standards: Standards | None = None,
 ) -> JobSearch:
     index = load_stages(stages_path)
     stage = index.resolve(stage_text, difficulty)
@@ -74,12 +80,14 @@ def search_jobs(
 
     roster = load_roster(box_path)
     table = load_table(table_path)
-    return search_stage(stage, roster, table, pages=pages, limit=limit, timeout=timeout, proven=proven)
+    return search_stage(stage, roster, table, pages=pages, limit=limit, timeout=timeout,
+                        proven=proven, standards=standards)
 
 
 def search_stage(
     stage: Stage, roster: Roster, table: OperatorTable, *,
     pages: int = 1, limit: int = 20, timeout: float = 30.0, proven: bool = True,
+    standards: Standards | None = None,
 ) -> JobSearch:
     """各入口共用分页、去重、难度过滤和编队排序。"""
     summaries = []
@@ -102,6 +110,6 @@ def search_stage(
             hidden += 1
         elif supports_difficulty(item.difficulty, stage.difficulty):
             unique.append(item)
-    candidates = rank(unique, roster, table)
+    candidates = rank(unique, roster, table, standards=standards)
     return JobSearch(stage=stage, total=total, candidates=candidates,
                      fetched=len(seen) - hidden, hidden_unproven=hidden)

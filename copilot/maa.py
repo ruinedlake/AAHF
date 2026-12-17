@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
 import sys
 from ctypes import c_bool, c_char_p
 from pathlib import Path
@@ -136,6 +137,36 @@ def check_configuration(maa_dir: Path, root: Path, adb: str | None, address: str
         raise RuntimeError(f"找不到 ADB 程序，请检查路径：{adb}")
 
 
+def run_adb(adb: str, command: str, *, runtime: Path, timeout: float = 8.0) -> subprocess.CompletedProcess:
+    """只为 ADB 子进程指定可写的日志目录，避免影响 GUI 和其他后台任务。"""
+    env = None
+    flags = 0
+    if sys.platform == "win32":
+        temp = (runtime / "adb").resolve()
+        temp.mkdir(parents=True, exist_ok=True)
+        env = {**os.environ, "TMP": str(temp), "TEMP": str(temp)}
+        flags = subprocess.CREATE_NO_WINDOW
+    return subprocess.run([adb, command], capture_output=True, text=True, errors="replace",
+                          timeout=timeout, creationflags=flags, env=env)
+
+
+def _start_adb_server(adb: str, runtime: Path) -> None:
+    if sys.platform != "win32":
+        return
+    # MaaCore 直接启动 ADB 会沿用 GUI 的临时目录。先以独立环境启动，已有服务可复用。
+    try:
+        result = run_adb(adb, "start-server", runtime=runtime)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("启动 ADB 服务超时，请检查模拟器和 ADB 路径。") from None
+    except OSError as exc:
+        raise RuntimeError(f"无法启动 ADB 服务，请检查程序路径和临时目录权限。{exc}") from exc
+    if result.returncode:
+        detail = result.stderr.strip() or result.stdout.strip()
+        if "permission denied" in detail.lower():
+            raise RuntimeError(f"ADB 没有写入权限，请检查日志目录 {runtime / 'adb'}。")
+        raise RuntimeError(f"ADB 服务启动失败（退出码 {result.returncode}），请检查 ADB 路径和服务端口。")
+
+
 def _connect(
     Asst: Any,
     InstanceOptionType: Any,
@@ -175,6 +206,7 @@ def _connect(
     assistant = Asst(callback=callback)
     if not assistant.set_instance_option(InstanceOptionType.touch_type, touch.lower()):
         raise RuntimeError(f"MaaCore 不支持当前触控模式：{touch}")
+    _start_adb_server(adb, user_dir.parent)
     if not assistant.connect(adb, device, connection):
         raise RuntimeError(f"MAA 未能连接 {device}，请确认模拟器已启动。日志目录：{user_dir}")
     return assistant

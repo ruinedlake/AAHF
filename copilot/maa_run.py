@@ -57,13 +57,14 @@ def build_params(
     nav_name: str | None = None,
     is_raid: bool = False,
     support_unit_usage: int = 0,
+    ignore_requirements: bool = False,
 ) -> dict[str, Any]:
     common: dict[str, Any] = {
         "formation": formation,
         "add_trust": False,
-        "ignore_requirements": False,
+        "ignore_requirements": formation and ignore_requirements,
     }
-    if support_unit_usage:
+    if formation and support_unit_usage:
         common["support_unit_usage"] = int(support_unit_usage)
     if not navigate:
         return {"filename": str(job_path), **common}
@@ -106,10 +107,11 @@ def collect(callbacks: Queue, message: Any, timeout: float, started: float, stop
     actions: list[dict[str, Any]] = []
     stage_code: str | None = None
     stage_results: list[dict[str, Any]] = []
+    formation_issues: list[dict[str, str]] = []
 
     def finish(status: str, error: str | None = None) -> dict[str, Any]:
         result = _task_result(status, error, actions, monotonic() - started)
-        result.update(stage_code=stage_code, stage_results=stage_results)
+        result.update(stage_code=stage_code, stage_results=stage_results, formation_issues=formation_issues)
         for stage in reversed(stage_results):
             _record_stars(result, stage["stars"], "StageDrops")
         return result
@@ -148,6 +150,13 @@ def collect(callbacks: Queue, message: Any, timeout: float, started: float, stop
                     "elapsed_time": details.get("elapsed_time"),
                     "doc": details.get("doc"),
                 })
+            elif what == "BattleFormationOperUnavailable":
+                requirement = details.get("requirement_type")
+                label = {"level": "等级", "elite": "精英阶段", "skill_level": "技能等级或专精",
+                         "module": "模组"}.get(requirement, "练度")
+                issue = {"name": str(details.get("oper_name") or "未知干员"), "requirement": label}
+                if issue not in formation_issues:
+                    formation_issues.append(issue)
             elif what == "StageDrops":
                 stage = details.get("stage")
                 if not isinstance(stage, dict):
@@ -225,6 +234,7 @@ def run_copilot(
     formation: bool = True,
     navigate: bool = False,
     support_unit_usage: int = 0,
+    ignore_requirements: bool = False,
     stop_event: Any = None,
     root: Path | None = None,
     force_raid: bool | None = None,
@@ -257,7 +267,7 @@ def run_copilot(
             )
     params = build_params(
         job_path, formation=formation, navigate=navigate, nav_name=nav_name,
-        is_raid=is_raid, support_unit_usage=support_unit_usage,
+        is_raid=is_raid, support_unit_usage=support_unit_usage, ignore_requirements=ignore_requirements,
     )
 
     user_dir.mkdir(parents=True, exist_ok=True)
@@ -290,12 +300,15 @@ def run_copilot(
         result = collect(callbacks, Message, timeout, started, stop_event)
         _apply_star_evidence(result, read_star_evidence(log_path, offset))
         if result["maa_status"] == "failed":
-            failure = read_failure(log_path, offset)
+            failure = read_failure(log_path, offset, support_unit_usage=params.get("support_unit_usage", 0))
             if failure:
                 result["error_detail"] = failure
                 if failure["hint"]:
                     result["error"] = f"{result['error']}（{failure['task']}）"
                     result["error_hint"] = failure["hint"]
+            if result.get("formation_issues"):
+                summary = "、".join(f"{i['name']}（{i['requirement']}）" for i in result["formation_issues"])
+                result["error_hint"] = f"请核对{summary}。{result.get('error_hint', '')}"
 
         if result["maa_status"] == "failed" and result["actions"]:
             # 任务链也可能在战斗中中断，只有拿到结算证据才判断星级。
@@ -311,6 +324,8 @@ def run_copilot(
             "stage_id": stage_id,
             "navigate": navigate,
             "formation": formation,
+            "ignore_requirements": params["ignore_requirements"],
+            "support_unit_usage": params.get("support_unit_usage", 0),
             "job": str(job_path),
         })
         return result
@@ -332,12 +347,6 @@ HINTS = {
 }
 
 
-MISSING_HINT = (
-    "编队缺干员且没借到助战。MAA 会在助战列表里刷新最多 5 次找同名干员；"
-    "确认好友/路人有这个角色，或换一份作业。"
-)
-
-
 def _missing_names(text: str) -> list[str]:
     match = re.search(r'"why"\s*:\s*"OperatorMissing".*?"opers"\s*:\s*\[(.*?)\]', text, re.S)
     if not match:
@@ -346,7 +355,7 @@ def _missing_names(text: str) -> list[str]:
     return list(dict.fromkeys(names))
 
 
-def read_failure(log_path: Path, offset: int) -> dict[str, Any] | None:
+def read_failure(log_path: Path, offset: int, *, support_unit_usage: int = 0) -> dict[str, Any] | None:
     """从日志增量里找出失败在哪个子任务，并给出可操作提示。"""
     try:
         with open(log_path, "rb") as handle:
@@ -356,9 +365,12 @@ def read_failure(log_path: Path, offset: int) -> dict[str, Any] | None:
         return None
     if re.search(r'"why"\s*:\s*"OperatorMissing"', text):
         names = _missing_names(text)
-        hint = MISSING_HINT
-        if names:
-            hint = f"助战列表里没有找到：{'、'.join(names)}。" + hint
+        hint = f"未能编入{'、'.join(names)}。" if names else "MAA 未能凑齐编队。"
+        hint += "请核对游戏内实际持有的干员和练度。"
+        if support_unit_usage:
+            hint += "已允许借助战，最多补 1 人。"
+        else:
+            hint += "本次未开启助战。实际只差 1 人时可开启助战重试。"
         return {"task": "OperatorMissing", "hint": hint}
     matches = FAIL_LINE.findall(text)
     if not matches:

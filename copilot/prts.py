@@ -1,9 +1,10 @@
-"""prts.plus（MAA 作业站）只读客户端。
+"""prts.plus（MAA 作业站）作业查询、下载和通关点赞。
 
 接口（2026-12 实测）：
 - 列表 `GET /copilot/query?levelKeyword=<内部ID>&page=1&limit=20`
   返回的 `content` 只有编队，**没有 actions**；
 - 详情 `GET /copilot/get/<id>` 才有完整动作序列。
+- 点赞 `POST /copilot/rating` 只发送作业 ID 和 Like。
 
 `levelKeyword` 必须是内部 ID（如 `main_01-07`）；传错不会报错，而是返回全部关卡，
 所以调用方必须自己校验 `stage_name`。
@@ -16,12 +17,13 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
+from http.client import HTTPException, HTTPSConnection
 from typing import Any
 
 from .model import Job, Oper, Group
 
 BASE = "https://prts.maa.plus"
-USER_AGENT = "arknights-ai-copilot/0.1 (local research; read-only)"
+USER_AGENT = "arknights-ai-copilot/0.6"
 
 
 class PrtsError(RuntimeError):
@@ -149,3 +151,25 @@ def get(job_id: int, timeout: float = 30.0) -> JobSummary:
     if not isinstance(data, dict):
         raise PrtsError(f"作业 {job_id} 的详情格式不对")
     return JobSummary.from_api(data)
+
+
+def like(job_id: int, *, timeout: float = 5.0) -> None:
+    """只提交一次正向评价，不发送账号、BOX、凭据或战斗记录。"""
+    if type(job_id) is not int or job_id <= 0:
+        raise ValueError("无效的作业 ID")
+    body = json.dumps({"id": job_id, "rating": "Like"}).encode("utf-8")
+    conn = HTTPSConnection(urllib.parse.urlsplit(BASE).netloc, timeout=timeout)
+    try:
+        conn.request("POST", "/copilot/rating", body=body, headers={
+            "Content-Type": "application/json", "Accept": "application/json", "User-Agent": USER_AGENT,
+        })
+        response = conn.getresponse()
+        if response.status != 200:
+            raise PrtsError(f"作业站返回 HTTP {response.status}")
+        payload = json.loads(response.read(65536))
+        if not isinstance(payload, dict) or payload.get("status_code") != 200:
+            raise PrtsError("作业站未确认点赞")
+    except (OSError, HTTPException, ValueError) as exc:
+        raise PrtsError("未取得作业站的点赞确认") from exc
+    finally:
+        conn.close()

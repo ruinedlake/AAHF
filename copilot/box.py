@@ -7,6 +7,24 @@ from tempfile import NamedTemporaryFile
 from typing import Any
 
 
+def skland_box_path(yituliu: Path) -> Path:
+    return yituliu.with_name("OperBoxData.skland.json")
+
+
+def cached_boxes(yituliu: Path, maa: Path | None) -> list[Path]:
+    """优先上次同步的在线快照，缺少在线快照时仍可使用 MAA。"""
+    available = []
+    for path in (skland_box_path(yituliu), yituliu):
+        try:
+            available.append((path.stat().st_mtime_ns, path))
+        except OSError:
+            continue
+    paths = [path for _, path in sorted(available, key=lambda entry: entry[0], reverse=True)]
+    if maa is not None and maa.is_file():
+        paths.append(maa)
+    return paths
+
+
 def create_box(operators: Any, source: str) -> dict:
     if not isinstance(operators, list) or not operators:
         raise RuntimeError("没有取到干员记录，请确认账号和数据来源。")

@@ -2,7 +2,7 @@
 
 数据来源可以是：
 1. MAA「干员识别」导出的 JSON（字段名各版本略有差异，这里做宽松解析）；
-2. MAA 从一图流同步的练度数据；
+2. 森空岛扫码或一图流同步的练度数据；
 3. 手写的简化格式：`[{"name": "桃金娘", "elite": 2, "level": 60}]`。
 
 原则：**宁可标"未知"，也不要猜**。缺失的字段一律当作未知，不参与判定，
@@ -69,6 +69,7 @@ class Owned:
     module: int | None = None
     skill_mastery_levels: tuple[int | None, ...] | None = None
     module_levels: dict[str, int] | None = None
+    rarity: int | None = None
 
     def describe(self) -> str:
         parts = []
@@ -113,14 +114,31 @@ class Roster:
 
         返回 (是否满足, 说明)。None 表示"信息不足，无法判断"。
         """
-        if not requirements:
-            return True, []
         owned = self._ops.get(name)
         if owned is None:
             return False, ["未持有"]
 
+        requirements = requirements or {}
         notes: list[str] = []
         unknown = False
+
+        # 技能槽的解锁条件独立于作者填写的等级，也不改变比较等级时所对应的阶段。
+        if skill in (2, 3):
+            if owned.elite is None:
+                unknown = True
+                notes.append(f"精英阶段未知，无法确认技能 {skill} 是否解锁")
+            elif owned.elite < skill - 1:
+                return False, [f"技能 {skill} 需要精{skill - 1}"]
+
+        elite_need = requirements.get("elite")
+        level_need = requirements.get("level")
+        # 晋升后等级从 1 重新计算。作业指定阶段时，仅在同一阶段比较等级。
+        if elite_need in (0, 1, 2) and owned.elite != elite_need:
+            # 精零本身没有门槛。阶段未知且等级偏低时，干员也可能已经晋升。
+            if owned.elite is None and elite_need == 0 and (level_need or 0) > (owned.level or 0):
+                unknown = True
+                notes.append(f"精英阶段未知，无法确认是否满足精零 {level_need} 级")
+            level_need = None
 
         skill_need = requirements.get("skill_level")
         skill_level = owned.skill_level
@@ -130,8 +148,8 @@ class Roster:
             skill_level = skill_level + mastery if skill_level is not None and mastery is not None else None
 
         checks = (
-            ("elite", owned.elite, requirements.get("elite")),
-            ("level", owned.level, requirements.get("level")),
+            ("elite", owned.elite, elite_need),
+            ("level", owned.level, level_need),
             ("potential", owned.potential, requirements.get("potential", requirements.get("potentiality"))),
             ("skill_level", skill_level, skill_need),
         )
@@ -217,6 +235,7 @@ def _parse_one(item: Any) -> Owned | None:
         module=_to_int(_pick(item, "module", "module_level", "模组")),
         skill_mastery_levels=maa_masteries,
         module_levels=_module_levels(item),
+        rarity=_to_int(item.get("rarity")),
     )
 
 

@@ -56,6 +56,14 @@ class GeneratedPracticeTest(unittest.TestCase):
             root=None,
         )
 
+    def test_three_star_ai_draft_never_rates_a_reference(self):
+        success = {"maa_status": "completed", "stars": 3, "star_source": "StageDrops", "outcome": "cleared"}
+        with patch("copilot.practice.run_copilot", return_value=success), patch("copilot.prts.like") as like:
+            report = run_generated_practice(self.result, self.runtime, self.maa_dir, self.stop)
+        self.assertEqual(report["stars"], 3)
+        self.assertNotIn("community_feedback", report)
+        like.assert_not_called()
+
     def test_persists_connection_error(self):
         with patch("copilot.practice.run_copilot", side_effect=RuntimeError("MAA 未能连接")):
             report = run_generated_practice(self.result, self.runtime, self.maa_dir, self.stop)

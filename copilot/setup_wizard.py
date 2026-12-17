@@ -7,11 +7,12 @@ import os
 import shutil
 import socket
 import subprocess
-import sys
 from pathlib import Path
-from queue import Empty, Queue
-from threading import Thread
+from queue import Queue
 from typing import Any
+
+from .gui_tasks import run_setting_task
+from .maa import run_adb
 
 _DRIVES = ("C:", "D:", "E:")
 _PROGRAM_DIRS = (r"C:\Program Files", r"C:\Program Files (x86)", r"D:\Program Files")
@@ -32,10 +33,6 @@ CONNECTIONS = ("MuMuEmulator12", "General", "LDPlayer", "Nox", "BlueStacks")
 TOUCH_MODES = ("MaaTouch", "MiniTouch", "MuMuExtras", "Adb")
 
 
-def _no_window() -> int:
-    return 0x08000000 if sys.platform == "win32" else 0
-
-
 def detect_adb() -> str | None:
     for candidate in ADB_CANDIDATES:
         if Path(candidate).is_file():
@@ -44,13 +41,11 @@ def detect_adb() -> str | None:
     return found or None
 
 
-def adb_devices(adb: str, timeout: float = 8.0) -> tuple[list[str], str]:
+def adb_devices(adb: str, timeout: float = 8.0, *, root: Path | None = None) -> tuple[list[str], str]:
     """返回 (在线设备地址, 诊断信息)。"""
     try:
-        result = subprocess.run(
-            [adb, "devices"], capture_output=True, text=True, timeout=timeout,
-            creationflags=_no_window(), errors="replace",
-        )
+        runtime = (root or Path(__file__).resolve().parents[1]) / ".runtime"
+        result = run_adb(adb, "devices", runtime=runtime, timeout=timeout)
     except (OSError, subprocess.SubprocessError) as exc:
         return [], f"运行 adb 失败：{exc}"
     devices = []
@@ -62,9 +57,9 @@ def adb_devices(adb: str, timeout: float = 8.0) -> tuple[list[str], str]:
     return devices, note
 
 
-def detect_address(adb: str | None, timeout: float = 8.0) -> str | None:
+def detect_address(adb: str | None, timeout: float = 8.0, *, root: Path | None = None) -> str | None:
     if adb:
-        devices, _ = adb_devices(adb, timeout)
+        devices, _ = adb_devices(adb, timeout, root=root)
         for device in devices:
             if not device.startswith("emulator-"):
                 return device
@@ -97,7 +92,7 @@ def detect_maa(root: Path) -> Path | None:
 
 def detect_environment(root: Path) -> dict[str, Any]:
     adb = detect_adb()
-    address = detect_address(adb)
+    address = detect_address(adb, root=root)
     maa_dir = detect_maa(root)
     notes = []
     if maa_dir is None:
@@ -182,6 +177,38 @@ def probe_connection(
                 del assistant
 
 
+def connection_fields(master, root: Path) -> dict:
+    import tkinter as tk
+
+    config = load_config(root)
+    defaults = {"maa_dir": "", "adb": "", "address": "", "connection": "MuMuEmulator12", "touch": "MaaTouch"}
+    return {key: tk.StringVar(master, value=config.get(key) or default) for key, default in defaults.items()}
+
+
+def detect_into(root: Path, values: dict, status, button, *, initial: bool = False) -> None:
+    before = {key: values[key].get() for key in ("maa_dir", "adb", "address")}
+    if button.instate(["disabled"]) or (initial and all(value.strip() for value in before.values())):
+        return
+    prompt = "正在后台检测 MAA 和模拟器，可以继续填写设置…"
+    status.set(prompt)
+
+    def finish(detected, error) -> None:
+        # 用户可能已手填、测试或保存。检测回调不能覆盖较新的操作。
+        if status.get() != prompt:
+            return
+        if error is not None:
+            status.set(f"自动检测失败。{error}")
+            return
+        if initial and not detected["address"] and "MuMu" in (before["adb"] or detected["adb"] or ""):
+            detected["address"] = "127.0.0.1:16384"
+        for key, old in before.items():
+            if detected[key] and values[key].get() == old and not (initial and old.strip()):
+                values[key].set(str(detected[key]))
+        status.set("；".join(detected["notes"]) or "已完成检测，请点「测试连接」。")
+
+    run_setting_task(button, lambda: detect_environment(root), finish)
+
+
 def open_wizard(root: Path, master: Any, on_saved: Any = None) -> Any:
     return SetupWizard(root, master, on_saved)
 
@@ -206,27 +233,11 @@ class SetupWizard:
         self.window.geometry("740x660")
         self.window.minsize(620, 500)
         apply_theme(self.window)
-        config = load_config(self.root)
-        detected = detect_environment(self.root)
-        maa_dir = config.get("maa_dir") or detected["maa_dir"]
-        adb = config.get("adb") or detected["adb"] or ""
-        address = config.get("address") or detected["address"] or ""
-        if not address and adb and "MuMu" in adb:
-            address = "127.0.0.1:16384"
-        self.values = {
-            "maa_dir": tk.StringVar(value=str(maa_dir or "")),
-            "adb": tk.StringVar(value=adb),
-            "address": tk.StringVar(value=address),
-            "connection": tk.StringVar(value=config.get("connection") or "MuMuEmulator12"),
-            "touch": tk.StringVar(value=config.get("touch") or "MaaTouch"),
-        }
-        self.status = tk.StringVar(value="点「自动检测」或直接填写，然后点「测试连接」。")
+        self.values = connection_fields(self.window, self.root)
+        self.status = tk.StringVar(self.window, value="点「自动检测」或直接填写，然后点「测试连接」。")
         self.preview = None
-        self._queue: Queue = Queue()
         self._build()
-        notes = "；".join(detected["notes"])
-        if notes:
-            self.status.set(notes)
+        detect_into(self.root, self.values, self.status, self.detect_button, initial=True)
 
     def _build(self) -> None:
         from .gui import PAGE_PADDING, wrapping_label
@@ -258,7 +269,8 @@ class SetupWizard:
 
         buttons = ttk.Frame(page)
         buttons.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(18, 12))
-        ttk.Button(buttons, text="自动检测", command=self._detect).pack(side="left")
+        self.detect_button = ttk.Button(buttons, text="自动检测", command=self._detect)
+        self.detect_button.pack(side="left")
         self.test_button = ttk.Button(buttons, text="测试连接", command=self._test)
         self.test_button.pack(side="left", padx=12)
         ttk.Button(buttons, text="保存", command=self._save).pack(side="right")
@@ -269,7 +281,6 @@ class SetupWizard:
         )
         self.preview_label = ttk.Label(page)
         self.preview_label.grid(row=7, column=0, columnspan=3, pady=8)
-        self.window.after(120, self._poll)
 
     def _browse(self, key: str) -> None:
         if key == "maa_dir":
@@ -280,14 +291,7 @@ class SetupWizard:
             self.values[key].set(chosen)
 
     def _detect(self) -> None:
-        detected = detect_environment(self.root)
-        if detected["maa_dir"]:
-            self.values["maa_dir"].set(str(detected["maa_dir"]))
-        if detected["adb"]:
-            self.values["adb"].set(detected["adb"])
-        if detected["address"]:
-            self.values["address"].set(detected["address"])
-        self.status.set("；".join(detected["notes"]) or "已填入检测结果，请点「测试连接」。")
+        detect_into(self.root, self.values, self.status, self.detect_button)
 
     def _test(self) -> None:
         values = {key: var.get().strip() for key, var in self.values.items()}
@@ -300,27 +304,21 @@ class SetupWizard:
         if not (maa_dir / "MaaCore.dll").is_file():
             self.status.set("MAA 目录里没有 MaaCore.dll，请选包含 MAA.exe 的那一级。")
             return
-        self.test_button.state(["disabled"])
         self.status.set("正在连接模拟器…（请先关闭 MAA 窗口）")
 
-        def work() -> None:
-            ok, message, png = probe_connection(
+        def work():
+            return probe_connection(
                 self.root, maa_dir, values["adb"], values["address"],
                 values["connection"], values["touch"],
             )
-            self._queue.put((ok, message, png))
 
-        Thread(target=work, daemon=True).start()
+        run_setting_task(self.test_button, work, self._show_test)
 
-    def _poll(self) -> None:
-        if not self.window.winfo_exists():
+    def _show_test(self, result, error) -> None:
+        if error is not None:
+            self.status.set(f"测试连接失败。{error}")
             return
-        try:
-            ok, message, png = self._queue.get_nowait()
-        except Empty:
-            self.window.after(150, self._poll)
-            return
-        self.test_button.state(["!disabled"])
+        ok, message, png = result
         self.status.set(message)
         if ok and png:
             try:
@@ -329,7 +327,6 @@ class SetupWizard:
                 self.preview_label.configure(image=image)
             except Exception:  # noqa: BLE001
                 self.preview_label.configure(text="连接成功（截图预览不可用）")
-        self.window.after(150, self._poll)
 
     def _save(self) -> None:
         values = {key: var.get().strip() for key, var in self.values.items()}

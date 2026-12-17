@@ -11,7 +11,8 @@ from dataclasses import dataclass
 from http.client import HTTPException, HTTPSConnection
 from pathlib import Path
 from threading import Event
-from time import time
+from time import monotonic, time
+from typing import Callable
 from urllib.parse import urlencode
 from uuid import uuid4
 
@@ -61,6 +62,10 @@ class SklandClient:
         self._cred = self._token = ""
         self._roles: list[Role] = []
 
+    def close(self) -> None:
+        self._cred = self._token = ""
+        self._roles.clear()
+
     def _request(self, host: str, path: str, *, body: dict | None = None, headers: dict | None = None) -> dict:
         if self.stop.is_set():
             raise SklandError("同步已取消。")
@@ -84,13 +89,35 @@ class SklandClient:
                     result = json.load(response)
         except (HTTPException, OSError, ValueError):
             raise SklandError("连接鹰角或森空岛失败，请检查网络后重试。") from None
+        if self.stop.is_set():
+            raise SklandError("同步已取消。")
         if not isinstance(result, dict):
             raise SklandError("森空岛返回格式异常，请稍后重试。")
         return result
 
     def create_login(self) -> str:
+        self.close()
         result = self._request(PASSPORT, "/general/v1/gen_scan/login", body={"appCode": APP_CODE})
         return _required(_data(result, "申请二维码"), "scanId")
+
+    def wait_for_login(self, scan_id: str, on_scanned: Callable[[], None], timeout: int = 120) -> None:
+        deadline = monotonic() + timeout
+        scanned = False
+        while not self.stop.is_set():
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise SklandError("二维码已过期，请重新生成。")
+            if self.stop.wait(min(2, remaining)):
+                break
+            if monotonic() >= deadline:
+                continue
+            status = self.check_login(scan_id)
+            if status == 0:
+                return
+            if status == 101 and not scanned:
+                scanned = True
+                on_scanned()
+        raise SklandError("同步已取消。")
 
     def check_login(self, scan_id: str) -> int:
         """100 等待扫码，101 等待手机确认，0 已成功授权。"""
@@ -101,6 +128,8 @@ class SklandClient:
             return status
         if status == 102:
             raise SklandError("二维码已过期，请重新生成。")
+        if status == 103:
+            raise SklandError("本次扫码未完成，请重新生成二维码。")
         scan_code = _required(_data(result, "扫码确认"), "scanCode")
         auth = self._request(PASSPORT, "/user/auth/v1/token_by_scan_code", body={"scanCode": scan_code})
         grant = self._request(
@@ -131,6 +160,7 @@ class SklandClient:
         return _data(result, action)
 
     def roles(self) -> list[Role]:
+        self._roles.clear()
         data = self._read("/api/v1/game/player/binding", "", "读取绑定角色")
         roles = []
         for game in data.get("list") or []:
@@ -140,7 +170,7 @@ class SklandClient:
                 if not isinstance(item, dict):
                     continue
                 uid = str(item.get("uid", ""))
-                if re.fullmatch(r"[0-9]{1,24}", uid):
+                if re.fullmatch(r"[0-9]{1,24}", uid) and not any(role.uid == uid for role in roles):
                     roles.append(Role(uid, str(item.get("nickName") or "未命名角色"),
                                       str(item.get("channelName") or "未知区服")))
         if not roles:
@@ -165,10 +195,13 @@ def convert_characters(characters: object, table: OperatorTable) -> dict:
         raise SklandError("所选角色没有干员记录，请在森空岛确认角色数据。")
     branches = json.loads(MODULES.read_text(encoding="utf-8"))
     rows = []
+    seen = set()
     for item in characters:
         char_id = item.get("id") if isinstance(item, dict) else None
-        if not isinstance(char_id, str) or not re.fullmatch(r"char_[A-Za-z0-9_]+", char_id):
+        if (not isinstance(char_id, str) or not re.fullmatch(r"char_[A-Za-z0-9_]+", char_id)
+                or char_id in seen):
             raise SklandError("森空岛干员 ID 异常，已保留原快照。")
+        seen.add(char_id)
         operator = table.by_id(char_id)
         level = _number(item.get("level"), 1, 90)
         elite = _number(item.get("evolvePhase"), 0, 2)
@@ -187,7 +220,7 @@ def convert_characters(characters: object, table: OperatorTable) -> dict:
             for skill in item["skills"]:
                 skill = skill if isinstance(skill, dict) else {}
                 slot = {"level": _number(skill.get("level"), 0, 3)}
-                if isinstance(skill.get("id"), str):
+                if isinstance(skill.get("id"), str) and re.fullmatch(r"[A-Za-z0-9_-]+", skill["id"]):
                     slot["id"] = skill["id"]
                 skills.append(slot)
             row["skills"] = skills
@@ -195,9 +228,10 @@ def convert_characters(characters: object, table: OperatorTable) -> dict:
             equips = []
             for equip in item["equips"]:
                 key = equip.get("id") if isinstance(equip, dict) else None
-                if not isinstance(key, str) or not key or branches.get(key) == "":
+                if not isinstance(key, str) or not re.fullmatch(r"uniequip_[A-Za-z0-9_]+", key) or branches.get(key) == "":
                     continue
-                entry = {"id": key, "level": _number(equip.get("level"), 0, 3)}
+                level = 0 if equip.get("locked") is True else _number(equip.get("level"), 0, 3)
+                entry = {"id": key, "level": level}
                 if key in branches:
                     entry["type"] = branches[key]
                 equips.append(entry)

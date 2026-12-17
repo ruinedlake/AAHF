@@ -90,6 +90,87 @@ class SearchRunCliTest(unittest.TestCase):
             self.assertEqual(code, 0, err)
             run.assert_called_once()
 
+    def test_auto_requires_explicit_selection_for_multiple_shortfalls(self):
+        job = JobSummary.from_api({"id": 42, "content": {
+            **self.content, "opers": [{"name": "夜莺"}, {"name": "能天使"}],
+        }})
+        args = ("auto", "4-1", "--box", BOX)
+        with (patch("copilot.plan.query", return_value=QueryResult(items=[job])),
+              patch("copilot.prts.get", return_value=job) as get,
+              patch("copilot.cli._run_job", return_value=0) as run):
+            for options in ((), ("--borrow",), ("--job-id", "99"), ("--job-id", "0")):
+                self.assertEqual(self.invoke(*args, *options)[0], 2)
+            get.assert_not_called()
+            run.assert_not_called()
+            code, _, err = self.invoke(*args, "--job-id", "42", "--dry-run")
+            self.assertEqual(code, 0, err)
+            run.assert_not_called()
+            for options in ((), ("--borrow",)):
+                code, out, err = self.invoke(*args, "--job-id", "42", *options)
+                self.assertEqual(code, 0, err)
+                self.assertIn("缺员 2 项", out)
+                command = run.call_args.args[0]
+                self.assertEqual(command.borrow, bool(options))
+                self.assertEqual(json.loads(command.job.read_text(encoding="utf8")), job.content)
+
+    def test_explicit_job_with_one_shortfall_may_try_without_support(self):
+        job = JobSummary.from_api({"id": 43, "content": {
+            **self.content, "opers": [{"name": "桃金娘", "requirements": {"elite": 2, "level": 70}}],
+        }})
+        args = ("auto", "4-1", "--box", BOX)
+        with (patch("copilot.plan.query", return_value=QueryResult(items=[job])),
+              patch("copilot.prts.get", return_value=job),
+              patch("copilot.cli._run_job", return_value=0) as run):
+            self.assertEqual(self.invoke(*args)[0], 2)
+            run.assert_not_called()
+            self.assertEqual(self.invoke(*args, "--borrow")[0], 0)
+            self.assertTrue(run.call_args.args[0].borrow)
+            code, out, err = self.invoke(*args, "--job-id", "43")
+            self.assertEqual(code, 0, err)
+            self.assertIn("练度不足 1 项", out)
+            self.assertFalse(run.call_args.args[0].borrow)
+
+    def test_auto_feedback_requires_verified_origin_and_respects_flags(self):
+        job = JobSummary.from_api({"id": 74, "content": self.content})
+        report = self.root / "result.json"
+        result = {"maa_status": "completed", "stars": 3, "star_source": "StageDrops", "outcome": "cleared"}
+        args = ("auto", "4-1", "--box", BOX, "--job-id", "74")
+        with (patch("copilot.plan.query", return_value=QueryResult(items=[job])),
+              patch("copilot.prts.get", return_value=job), patch("copilot.prts.like") as like,
+              patch("copilot.maa_run.run_copilot", return_value=result) as run):
+            code, _, err = self.invoke(*args, "--no-auto-like", "--ignore-requirements")
+            self.assertEqual(code, 0, err)
+            self.assertTrue(run.call_args.kwargs["ignore_requirements"])
+            like.assert_not_called()
+            code, out, err = self.invoke(*args, "--report", report)
+            self.assertEqual(code, 0, err)
+            self.assertIn("已为作业点赞", out)
+            self.assertEqual(json.loads(report.read_text(encoding="utf8"))["community_feedback"]["job_id"], 74)
+            self.assertEqual(self.invoke(*args)[0], 0)
+            like.assert_called_once_with(74)
+
+    def test_local_job_filename_cannot_authorize_feedback(self):
+        local = self.root / "main_04-01-74-job.json"
+        local.write_text(json.dumps(self.content | {"id": 74}), encoding="utf8")
+        result = {"maa_status": "completed", "stars": 3, "star_source": "StageDrops", "outcome": "cleared"}
+        with patch("copilot.prts.like") as like, patch("copilot.maa_run.run_copilot", return_value=result) as run:
+            code, out, err = self.invoke("run", local, "--manual-formation", "--json")
+            self.assertEqual(code, 0, err)
+            self.assertFalse(run.call_args.kwargs["formation"])
+            self.assertNotIn("community_feedback", json.loads(out))
+            like.assert_not_called()
+
+    def test_like_timeout_does_not_change_successful_battle_status(self):
+        job = JobSummary.from_api({"id": 75, "content": self.content})
+        result = {"maa_status": "completed", "stars": 3, "star_source": "StageDrops", "outcome": "cleared"}
+        with (patch("copilot.plan.query", return_value=QueryResult(items=[job])),
+              patch("copilot.prts.get", return_value=job), patch("copilot.prts.like", side_effect=TimeoutError),
+              patch("copilot.maa_run.run_copilot", return_value=result)):
+            code, out, err = self.invoke("auto", "4-1", "--box", BOX, "--job-id", "75")
+            self.assertEqual(code, 0, err)
+            self.assertIn("未确认", out)
+            self.assertIn("3 星", out)
+
     def test_preflight_rejects_invalid_job_installation_and_connection(self):
         args = ("run", self.job, "--dry-run", "--maa-dir", self.maa)
         with patch("copilot.maa._sdk") as sdk, patch("copilot.maa_run.run_copilot") as run:

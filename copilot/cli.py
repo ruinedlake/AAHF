@@ -14,7 +14,8 @@ from uuid import uuid4
 
 from .adapt import replace_operator
 from .analyze import analyze
-from .box import save_box, save_json
+from .box import cached_boxes, save_box, save_json, skland_box_path
+from .feedback import community_feedback
 from .maa import resolve_maa_dir
 from .model import Job, load_job
 from .operators import load_table
@@ -22,6 +23,7 @@ from .plan import download_job, search_jobs, search_stage
 from .prts import PrtsError
 from .roster import load_roster
 from .stages import job_difficulty, load_stages
+from .training import load_standards
 from .validate import validate_local
 from .yituliu import fetch_yituliu_box
 
@@ -45,6 +47,10 @@ def _print_report(job, analysis, errors, warnings) -> None:
         print(f"缺员 {len(analysis.missing)} 处，练度不足 {len(analysis.underleveled)} 处。请先调整编队。")
     elif analysis.unknown:
         print("编队齐全，还有练度信息需要核对。")
+    elif analysis.is_campaign:
+        print("编队齐全。剿灭没有演习，请在消耗理智前核对阵容和练度。")
+    elif analysis.practice or analysis.verify:
+        print("编队齐全，星级建议仅供参考，请先演习验证。")
     else:
         print("编队和已知练度满足要求，建议先演习。")
     print()
@@ -80,6 +86,15 @@ def _print_report(job, analysis, errors, warnings) -> None:
             print(f"  ? {name}：{'；'.join(notes)}")
         print()
 
+    if any(check.standard for slot in analysis.slots for check in slot.choices):
+        print("【默认练度建议】作者未注明，仅供排序和提示")
+        for slot in analysis.slots:
+            for check in slot.choices:
+                if check.standard:
+                    prefix = f"{slot.name} · " if slot.group else ""
+                    print(f"  {prefix}{check.oper.name}　{check.standard.describe()}　{analysis.label(check)}")
+        print()
+
     if errors:
         print("【校验错误】")
         for item in errors:
@@ -111,9 +126,10 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("gui", help="打开干员练度和找作业窗口")
 
     fetch = sub.add_parser("fetch-box", help="获取干员练度并保存为 JSON")
-    fetch.add_argument("--source", choices=("maa", "yituliu"), default="maa", help="数据来源，默认用 MaaCore 截图识别")
+    fetch.add_argument("--source", choices=("maa", "yituliu", "skland"), default="maa",
+                       help="默认用 MaaCore 截图识别，skland 打开森空岛扫码窗口")
     _add_maa_connection_args(fetch)
-    fetch.add_argument("--timeout", type=int, default=180, help="等待识别或网络请求的超时秒数，默认 180")
+    fetch.add_argument("--timeout", type=int, default=180, help="等待扫码、识别或网络请求的超时秒数，默认 180")
     fetch.add_argument("-o", "--output", type=Path, help="输出 JSON 路径，默认写入 .runtime")
 
     check = sub.add_parser("check", help="对照 box 分析一份作业")
@@ -159,7 +175,6 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("job", type=Path, help="已下载或生成的 MAA 作业 JSON")
     _add_maa_connection_args(run)
     run.add_argument("--navigate", action="store_true", help="由 MAA 从当前章节地图选关并正式作战，会使用理智。默认从演习编队页开始")
-    run.add_argument("--manual-formation", action="store_true", help="使用当前编队。默认由 MAA 根据作业自动编队")
     run.add_argument("--timeout", type=int, default=600, help="执行和等待结算的时限（秒），默认 600")
     run.add_argument("--report", type=Path, help="结果 JSON 的新文件路径，默认存入 .runtime/maa-runs")
     run.add_argument("--json", action="store_true", help="在标准输出同时打印完整结果 JSON")
@@ -173,14 +188,19 @@ def build_parser() -> argparse.ArgumentParser:
     auto.add_argument("--difficulty", help="normal / four_star（突袭、磨难）")
     auto.add_argument("--pages", type=int, default=1, help="拉取页数，默认 1")
     auto.add_argument("--limit", type=int, default=20, help="每页条数，默认 20")
-    auto.add_argument("--job-id", type=int, help="指定作业 ID，默认用排名第一的那份")
+    auto.add_argument("--job-id", type=int, help="手动指定搜索结果中的作业，即使 BOX 显示缺员或练度不足也会尝试")
     auto.add_argument("--job-out", type=Path, help="作业保存路径，默认 .runtime/auto")
     auto.add_argument("--table", default=str(DEFAULT_TABLE), help="干员主数据路径")
     auto.add_argument("--stages", default=str(DEFAULT_STAGES), help="关卡索引路径")
     auto.add_argument("--navigate", action="store_true", help="由 MAA 自动选关并正式作战（消耗理智）")
-    auto.add_argument("--manual-formation", action="store_true", help="使用当前编队")
+    for command in (run, auto):
+        formation = command.add_mutually_exclusive_group()
+        formation.add_argument("--manual-formation", action="store_true", help="使用游戏内当前编队，不自动编队或借人")
+        formation.add_argument("--ignore-requirements", action="store_true",
+                               help="自动编队时放宽等级、技能等级和模组检查，仍需满足精英阶段")
+    auto.add_argument("--no-auto-like", action="store_true", help="本次确认三星后不向作业站点赞")
     auto.add_argument("--dry-run", action="store_true", help="只挑作业并保存，不交给 MAA")
-    auto.add_argument("--borrow", action="store_true", help="没有能直接抄的时，允许选只差一个、可借助战补齐的作业")
+    auto.add_argument("--borrow", action="store_true", help="允许借 1 人。自动选择时只考虑最多差一项的作业")
     auto.add_argument("--all", action="store_true", help="包含评分人数不足、没有被验证过的作业")
     auto.add_argument("--timeout", type=int, default=600, help="执行和等待结算的时限（秒）")
     auto.add_argument("--report", type=Path, help="结果 JSON 路径，默认存入 .runtime/maa-runs")
@@ -212,6 +232,11 @@ def _fetch_box(args: argparse.Namespace) -> int:
                 adb=args.adb, address=args.address, connection=args.connection,
                 root=ROOT,
             )
+        elif args.source == "skland":
+            from .gui_skland import fetch_with_window
+
+            output = args.output or skland_box_path(YITULIU_BOX)
+            snapshot = fetch_with_window(DEFAULT_TABLE, args.timeout)
         else:
             output = args.output or YITULIU_BOX
             token = os.environ.get("YITULIU_READ_TOKEN", "").strip()
@@ -250,7 +275,7 @@ def _adapt_job(args: argparse.Namespace) -> int:
         if errors:
             raise ValueError("作业有格式错误。\n" + "\n".join(errors))
 
-        analysis = analyze(job, roster, table)
+        analysis = analyze(job, roster, table, standards=load_standards(ROOT))
         print(analysis.summary())
         for warning in warnings:
             print(f"- {warning}")
@@ -260,9 +285,9 @@ def _adapt_job(args: argparse.Namespace) -> int:
             print(f"以下编队项仍需调整。{'、'.join(names)}")
             return 1
         if analysis.unknown or job.groups:
-            print("练度未知项和可选组需在演习前核对。")
+            print("练度未知项和可选组需在执行前核对。")
         if args.output is None:
-            print("可优先演习原作业。")
+            print("剿灭没有演习，请在消耗理智前核对阵容。" if analysis.is_campaign else "可优先演习原作业。")
             return 0
 
         contents = (json.dumps(reference, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
@@ -340,7 +365,8 @@ def _search_jobs(args: argparse.Namespace) -> int:
     if not args.json:
         print(f"关卡：{stage.describe()}")
     try:
-        found = search_stage(stage, roster, table, pages=args.pages, limit=args.limit, proven=not args.all)
+        found = search_stage(stage, roster, table, pages=args.pages, limit=args.limit,
+                             proven=not args.all, standards=load_standards(ROOT))
     except (PrtsError, OSError, ValueError) as exc:
         print(f"查询作业站失败：{exc}", file=sys.stderr)
         return 1
@@ -376,6 +402,8 @@ def _search_jobs(args: argparse.Namespace) -> int:
                     "missing_names": [m.name for m in c.analysis.missing],
                     "underleveled": c.underleveled,
                     "unknown": c.unknown,
+                    "below_default": c.analysis.practice,
+                    "default_unknown": c.analysis.verify,
                     "verdict": c.verdict(),
                 }
                 for c in candidates
@@ -386,9 +414,9 @@ def _search_jobs(args: argparse.Namespace) -> int:
         print("当前难度没有匹配的作业。" + ("可加 --all 查看评分不足的作业。" if hidden else ""))
     else:
         print(f"作业站：共 {found.total} 份，取回 {found.fetched} 份"
-              f"（可直抄 {len(found.direct)}，可借 1 人 {len(found.borrowable)}）"
+              f"（{found.direct_label} {len(found.direct)}，可借 1 人 {len(found.borrowable)}）"
               + (f"；另有 {hidden} 份评分不足已隐藏，加 --all 查看" if hidden else "") + "\n")
-        widths = (4, 9, 5, 5, 5, 6, 5, 9, 7)
+        widths = (4, 9, 5, 5, 5, 6, 5, 9, 10)
         header = ("#", "ID", "编队", "缺员", "练度", "未知", "评分", "赞/踩", "类型")
         print("  ".join(_cell(h, w, "right") for h, w in zip(header, widths)) + "  标题")
         for position, cand in enumerate(candidates[: max(1, args.top)], 1):
@@ -402,10 +430,11 @@ def _search_jobs(args: argparse.Namespace) -> int:
                 str(cand.unknown),
                 str(summary.rating_level),
                 f"{summary.like}/{summary.dislike}",
-                {"direct": "可直抄", "borrow": "借1人"}.get(cand.kind, "缺" + str(cand.problems)),
+                {"direct": cand.advice or "可直抄", "borrow": "借1人"}.get(cand.kind, f"差{cand.problems}项"),
             )
             line = "  ".join(_cell(c, w, "right") for c, w in zip(cells, widths))
-            print(f"{line}  {summary.title or '（无标题）'}")
+            tip = f"【{cand.advice}】" if cand.advice and cand.problems else ""
+            print(f"{line}  {tip}{summary.title or '（无标题）'}")
         print()
         best = candidates[0]
         print(f"最接近可抄：#{best.summary.id}（{best.verdict()}）{best.summary.title}")
@@ -413,6 +442,8 @@ def _search_jobs(args: argparse.Namespace) -> int:
             print(f"缺少：{best.missing_names()}")
         if best.kind == "borrow":
             print("只差一个编队项：加 --borrow 用助战补齐。")
+        if found.others:
+            print("BOX 可能未同步。可用 auto --job-id 指定作业手动尝试，助战最多补 1 人。")
         print(f"下载完整作业：python -m copilot search {args.stage} --box {args.box} --save .runtime/job_{best.summary.id}.json")
 
     if args.save:
@@ -505,7 +536,8 @@ def _run_job(args: argparse.Namespace) -> int:
             job, resolve_maa_dir(ROOT, args.maa_dir), RUNTIME / "maa", args.timeout,
             adb=args.adb, address=args.address, connection=args.connection,
             formation=not args.manual_formation, navigate=args.navigate,
-            support_unit_usage=1 if getattr(args, "borrow", False) else 0,
+            ignore_requirements=args.ignore_requirements,
+            support_unit_usage=int(args.borrow and not args.manual_formation),
             root=ROOT, force_raid=force_raid,
         ))
     except (OSError, RuntimeError, ValueError, ImportError) as exc:
@@ -513,6 +545,10 @@ def _run_job(args: argparse.Namespace) -> int:
     except KeyboardInterrupt:
         report.update(maa_status="stopped", error="用户中断了执行。")
     report["finished_at"] = datetime.now(timezone.utc).isoformat()
+    if getattr(args, "community_job", None) is not None:
+        report["community_feedback"] = community_feedback(
+            report, args.community_job, args.stage, job, RUNTIME, enabled=not args.no_auto_like,
+        )
     try:
         save_json(path, report)
     except OSError as exc:
@@ -536,6 +572,8 @@ def _run_job(args: argparse.Namespace) -> int:
         elif report["maa_status"] == "completed":
             line += "（星级未确认）"
         print(line)
+        if feedback := report.get("community_feedback"):
+            print(f"作业 #{feedback['job_id']}　{feedback['message']}")
         if report.get("actions"):
             print(f"共执行 {len(report['actions'])} 个动作，耗时 {report.get('elapsed_seconds', '?')} 秒")
         if report["error"]:
@@ -546,13 +584,14 @@ def _run_job(args: argparse.Namespace) -> int:
 
 
 def _auto_job(args: argparse.Namespace) -> int:
-    """挑一份"能直接抄"的作业（缺员 0、练度够），保存后交给 MAA。"""
+    """自动挑选编队匹配的作业，或尝试用户明确指定的候选。"""
     try:
         found = search_jobs(
             args.stage, args.box,
             table_path=args.table, stages_path=args.stages,
             difficulty=args.difficulty, pages=args.pages, limit=args.limit,
             proven=not getattr(args, "all", False),
+            standards=load_standards(ROOT),
         )
     except (OSError, ValueError, PrtsError) as exc:
         print(f"找作业失败：{exc}", file=sys.stderr)
@@ -560,32 +599,30 @@ def _auto_job(args: argparse.Namespace) -> int:
 
     stage = found.stage
     print(f"关卡：{stage.describe()}　候选 {found.total} 份"
-          f"（可直抄 {len(found.direct)}，可借 1 人 {len(found.borrowable)}）")
+          f"（{found.direct_label} {len(found.direct)}，可借 1 人 {len(found.borrowable)}）")
     if not found.candidates:
         print(f"作业站没有 {stage.code} 的候选。", file=sys.stderr)
         return 2
 
     borrow = False
-    if args.job_id:
+    if args.job_id is not None:
         chosen = next((c for c in found.candidates if c.summary.id == args.job_id), None)
         if chosen is None:
             print(f"候选里没有作业 #{args.job_id}。", file=sys.stderr)
             return 2
-        if chosen.problems > 1:
-            print(f"#{args.job_id} 缺 {chosen.problems} 项，超过助战能补的范围。", file=sys.stderr)
-            return 2
-        if chosen.problems == 1:
-            if not args.borrow:
-                print(f"#{args.job_id} 只差一个（{chosen.problem_names()}），"
-                      "加 --borrow 可以尝试借助战。", file=sys.stderr)
-                return 2
-            borrow = True
+        borrow = args.borrow and not args.manual_formation and chosen.problems > 0
+        if chosen.kind == "other" or (chosen.borrowable and not borrow):
+            support = "最多借 1 人" if borrow else "不借助战"
+            print(f"手动指定作业。本地 BOX 显示缺员 {chosen.missing} 项，练度不足 {chosen.underleveled} 项。"
+                  f"本次{support}，实际编队可能失败。")
+            if not args.dry_run and (args.navigate or stage.is_campaign):
+                print("本次作战会消耗理智。")
     else:
         direct = next((c for c in found.direct if not c.unknown or args.dry_run), None)
         support = next((c for c in found.borrowable if not c.unknown or args.dry_run), None)
         if direct:
             chosen = direct
-        elif args.borrow and support:
+        elif args.borrow and support and not args.manual_formation:
             chosen = support
             borrow = True
         else:
@@ -628,7 +665,8 @@ def _auto_job(args: argparse.Namespace) -> int:
     run_args = argparse.Namespace(
         job=job_path, maa_dir=args.maa_dir, adb=args.adb, address=args.address,
         connection=args.connection, navigate=args.navigate,
-        manual_formation=args.manual_formation, timeout=args.timeout,
+        manual_formation=args.manual_formation, ignore_requirements=args.ignore_requirements, timeout=args.timeout,
+        community_job=detail, stage=stage, no_auto_like=args.no_auto_like,
         report=args.report, json=False, dry_run=False, borrow=borrow,
         difficulty=stage.difficulty if stage.difficulty in ("NORMAL", "FOUR_STAR") else None,
     )
@@ -647,7 +685,7 @@ def _generate_job(args: argparse.Namespace) -> int:
         print("--timeout 必须是正整数。", file=sys.stderr)
         return 2
 
-    box = args.box or (YITULIU_BOX if YITULIU_BOX.is_file() else MAA_BOX)
+    box = args.box or next(iter(cached_boxes(YITULIU_BOX, MAA_BOX)), MAA_BOX)
     output = args.output or RUNTIME / "generated" / f"{uuid4().hex[:12]}.json"
     try:
         if output.expanduser().exists():
@@ -727,10 +765,11 @@ def main(argv: list[str] | None = None) -> int:
     table = load_table(args.table if Path(args.table).exists() else DEFAULT_TABLE)
     try:
         roster = load_roster(args.box)
+        standards = load_standards(ROOT)
     except (OSError, ValueError) as exc:
-        print(f"读取 box 失败：{exc}", file=sys.stderr)
+        print(f"读取 BOX 或练度标准失败：{exc}", file=sys.stderr)
         return 1
-    analysis = analyze(job, roster, table)
+    analysis = analyze(job, roster, table, standards=standards)
 
     if args.json:
         payload = {
@@ -761,6 +800,13 @@ def main(argv: list[str] | None = None) -> int:
             ],
             "underleveled": [{"name": n, "notes": notes} for n, notes in analysis.underleveled],
             "unknown": [{"name": n, "notes": notes} for n, notes in analysis.unknown],
+            "below_default": analysis.practice,
+            "default_unknown": analysis.verify,
+            "default_checks": [
+                {"name": c.oper.name, "group": slot.name if slot.group else None,
+                 "suggested": c.standard.describe(), "status": analysis.label(c)}
+                for slot in analysis.slots for c in slot.choices if c.standard
+            ],
             "errors": errors,
             "warnings": warnings,
         }

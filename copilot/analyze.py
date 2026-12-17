@@ -1,13 +1,14 @@
-"""把一份作业和一份 box 对起来：能抄 / 缺谁 / 换谁 / 哪里不确定。"""
+"""对比作业与 BOX。缺员和明确的练度要求决定助战，星级建议只用于提示和排序。"""
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 
 from .model import Job, Oper
 from .operators import OperatorTable
 from .roster import Roster
 from .substitute import Candidate, find_substitutes
+from .training import DEFAULTS, Standard, Standards
 
 
 @dataclass
@@ -19,6 +20,33 @@ class Missing:
     alternatives: list[Candidate] = field(default_factory=list)
 
 
+# 可选组优先选符合要求的成员。只有整个组都无法满足明确条件时才考虑助战。
+_PREFERENCE = ("ok", "verify", "practice", "unknown", "under", "missing")
+STATUS_LABELS = {
+    "ok": "可", "verify": "待核对", "practice": "建议演习",
+    "unknown": "未知", "under": "练度不足", "missing": "缺员",
+}
+
+
+@dataclass
+class OperCheck:
+    oper: Oper
+    status: str
+    notes: list[str]
+    standard: Standard | None = None
+
+
+@dataclass
+class Slot:
+    name: str
+    group: bool
+    choices: list[OperCheck]
+
+    @property
+    def best(self) -> OperCheck | None:
+        return min(self.choices, key=lambda c: _PREFERENCE.index(c.status), default=None)
+
+
 @dataclass
 class Analysis:
     job: Job
@@ -28,106 +56,116 @@ class Analysis:
     underleveled: list[tuple[str, list[str]]] = field(default_factory=list)
     unknown: list[tuple[str, list[str]]] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    slots: list[Slot] = field(default_factory=list)
+    practice: list[str] = field(default_factory=list)
+    verify: list[str] = field(default_factory=list)
+
+    @property
+    def is_campaign(self) -> bool:
+        return str(self.job.stage_name).startswith("camp_")
+
+    @property
+    def practice_label(self) -> str:
+        return "低于建议" if self.is_campaign else STATUS_LABELS["practice"]
+
+    def label(self, check: OperCheck) -> str:
+        if check.status == "ok" and check.standard:
+            return "符合建议"
+        if check.status == "practice":
+            return self.practice_label
+        return STATUS_LABELS[check.status]
 
     @property
     def playable(self) -> bool:
-        """所有编队项均有足够的练度信息，并且满足已知要求。"""
+        """只判断能否满足明确要求。按星级估计的建议不阻止演习。"""
         return not (self.missing or self.underleveled or self.unknown)
 
     def summary(self) -> str:
         return (
             f"可用 {len(self.available)} 人，缺员 {len(self.missing)} 处，"
-            f"练度不足 {len(self.underleveled)} 人，信息未知 {len(self.unknown)} 人"
+            f"练度不足 {len(self.underleveled)} 人，信息未知 {len(self.unknown)} 人，"
+            f"{self.practice_label} {len(self.practice)} 处，默认练度待核对 {len(self.verify)} 处"
         )
 
 
-def _check_oper(
-    oper: Oper,
-    roster: Roster,
-    table: OperatorTable,
-    analysis: Analysis,
-    kind: str = "oper",
-    group_name: str | None = None,
-) -> None:
-    if oper.name not in roster:
-        analysis.missing.append(
-            Missing(
-                name=oper.name,
-                kind=kind,
-                group_name=group_name,
-                note="未持有",
-                alternatives=find_substitutes(oper.name, roster, table),
-            )
-        )
-        return
+def _check_oper(oper: Oper, roster: Roster, table: OperatorTable, standards: Standards) -> OperCheck:
+    owned = roster.get(oper.name)
+    standard = None
+    # 部分填写也以作者为准。精零和不带模组是有意义的 0，其他数值项的 0 表示不限。
+    requirements = oper.requirements or {}
+    if not any(value not in (None, -1) and (value != 0 or key in ("elite", "module"))
+               for key, value in requirements.items()):
+        info = table.by_name(oper.name)
+        rarity = (info.rarity if info else 0) or (owned.rarity if owned else None)
+        standard = standards.get(rarity)
+    if owned is None:
+        return OperCheck(oper, "missing", ["未持有"], standard)
 
-    status, notes = roster.meets(oper.name, oper.requirements, skill=oper.skill)
-    if status is False:
-        analysis.underleveled.append((oper.name, notes))
-    elif status is None:
-        analysis.unknown.append((oper.name, notes))
-        analysis.available.append(oper.name)
-    else:
-        analysis.available.append(oper.name)
+    # 即使没有 requirements，也要先确认所选技能能解锁。
+    met, notes = roster.meets(oper.name, oper.requirements, skill=oper.skill)
+    if met is not True:
+        return OperCheck(oper, "unknown" if met is None else "under", notes, standard)
+    if standard:
+        met, notes = roster.meets(oper.name, asdict(standard))
+        if met is not True:
+            return OperCheck(oper, "verify" if met is None else "practice", notes, standard)
+    return OperCheck(oper, "ok", [], standard)
 
 
-def analyze(job: Job, roster: Roster, table: OperatorTable) -> Analysis:
+def _missing(slot: Slot, roster: Roster, table: OperatorTable) -> Missing:
+    if not slot.group:
+        return Missing(slot.name, "oper", note="未持有", alternatives=find_substitutes(slot.name, roster, table))
+
+    names = [check.oper.name for check in slot.choices]
+    missing = Missing("、".join(names) or slot.name, "group", slot.name, "该组候选均未持有")
+    seen = set()
+    for name in names:
+        for cand in find_substitutes(name, roster, table):
+            if cand.operator.name not in seen:
+                seen.add(cand.operator.name)
+                missing.alternatives.append(cand)
+    missing.alternatives.sort(key=lambda c: -c.score)
+    return missing
+
+
+def analyze(job: Job, roster: Roster, table: OperatorTable, *, standards: Standards | None = None) -> Analysis:
     analysis = Analysis(job=job, roster=roster)
-
-    for oper in job.opers:
-        _check_oper(oper, roster, table, analysis)
-
+    rules = DEFAULTS if standards is None else standards
+    for op in job.opers:
+        analysis.slots.append(Slot(op.name, False, [_check_oper(op, roster, table, rules)]))
     for group in job.groups:
-        satisfied: list[str] = []
-        unknown: list[tuple[str, list[str]]] = []
-        underleveled: list[tuple[str, list[str]]] = []
-        owned_names: list[str] = []
-        for oper in group.opers:
-            if oper.name not in roster:
-                continue
-            owned_names.append(oper.name)
-            status, notes = roster.meets(oper.name, oper.requirements, skill=oper.skill)
-            if status is True:
-                satisfied.append(oper.name)
-            elif status is None:
-                unknown.append((oper.name, notes))
-            else:
-                underleveled.append((oper.name, notes))
+        analysis.slots.append(Slot(group.name, True, [_check_oper(op, roster, table, rules) for op in group.opers]))
 
-        if satisfied:
-            analysis.available.append(f"{satisfied[0]}（可选组「{group.name}」）")
-            for other in satisfied[1:]:
-                analysis.notes.append(
-                    f"可选组「{group.name}」还有 {other} 可用，失败时可换"
-                )
-        elif unknown:
-            analysis.unknown.append((group.name, [f"候选缺少练度信息：{'、'.join(n for n, _ in unknown)}"]))
-            analysis.available.append(f"{unknown[0][0]}（可选组「{group.name}」，练度未知）")
-        elif underleveled:
-            detail = "；".join(f"{name}：{'、'.join(notes)}" if notes else name
-                              for name, notes in underleveled)
-            analysis.underleveled.append((group.name, [detail]))
-        else:
-            missing = Missing(
-                name="、".join(op.name for op in group.opers) or group.name,
-                kind="group",
-                group_name=group.name,
-                note="该组候选均未持有",
-            )
-            seen: set[str] = set()
-            for op in group.opers:
-                for cand in find_substitutes(op.name, roster, table):
-                    if cand.operator.name not in seen:
-                        seen.add(cand.operator.name)
-                        missing.alternatives.append(cand)
-            missing.alternatives.sort(key=lambda c: -c.score)
-            analysis.missing.append(missing)
+    for slot in analysis.slots:
+        best = slot.best
+        if best is None or best.status == "missing":
+            analysis.missing.append(_missing(slot, roster, table))
+            continue
+        if best.status in ("under", "unknown"):
+            notes = best.notes
+            if slot.group:
+                notes = [f"{c.oper.name}：{'、'.join(c.notes)}" for c in slot.choices if c.status == best.status]
+            if best.status == "under":
+                analysis.underleveled.append((slot.name, notes))
+                continue
+            analysis.unknown.append((slot.name, notes))
+
+        name = best.oper.name
+        if slot.group:
+            name += f"（可选组「{slot.name}」）"
+            for other in slot.choices:
+                if other is not best and other.status == "ok":
+                    analysis.notes.append(f"可选组「{slot.name}」还有 {other.oper.name} 可用，失败时可换")
+        analysis.available.append(name)
+        if best.status == "practice":
+            analysis.practice.append(name)
+        elif best.status == "verify":
+            analysis.verify.append(name)
 
     if analysis.missing:
-        analysis.notes.append("存在缺员：直接执行会失败，先按替代建议改作业，再用演习验证")
+        analysis.notes.append("有干员缺失，请先核对助战或替代方案。")
     if analysis.underleveled:
         analysis.notes.append("练度不足：即使干员对得上，也可能因为面板/技能等级失败")
     if analysis.unknown:
-        analysis.notes.append("box 缺少技能/模组信息：建议用一图流同步后重新分析")
-
+        analysis.notes.append("BOX 缺少作业要求的练度信息，建议同步后重新分析")
     return analysis
